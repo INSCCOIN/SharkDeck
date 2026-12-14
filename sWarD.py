@@ -17,8 +17,10 @@ Output (per session, in --out, default ~/.sharkdeck/sward):
 GPS is optional: gpsd on localhost:2947, or raw NMEA from --gps DEV, or the
 first /dev/ttyACM* / /dev/ttyUSB* that speaks NMEA. Found automatically.
 
-Keys: Tab view (APs/Clients/Probes)  s sort  / filter  c clear filter
-      Up/Down/PgUp/PgDn scroll  q quit
+  sudo python3 sWarD.py --doctor        explain why an adapter isn't working
+
+Keys: Tab view (Networks/Devices/Searches)  S sort  / filter  C clear filter
+      A hide/show antennas  Up/Down/PgUp/PgDn move  Q quit
 """
 
 import argparse
@@ -327,40 +329,96 @@ class Adapter:
         self.thread = None
         self.dead = False
         self.lock = threading.Lock()
+        self.cap_iface = iface
+        self.made_vif = None
+        self.error = ""
+        self.bad_chans = set()
 
     # -- mode
+    def _try(self, *cmds):
+        out = ""
+        for c in cmds:
+            rc, o = sh(c)
+            if rc != 0:
+                out = o.strip().splitlines()[-1] if o.strip() else "rc=%d" % rc
+                return False, out
+        return True, ""
+
     def to_monitor(self):
+        """Try every known way to get a monitor-mode interface on this adapter."""
+        i = self.iface
+        if shutil.which("rfkill"):
+            sh(["rfkill", "unblock", "wifi"])
         if shutil.which("nmcli"):
-            rc, _ = sh(["nmcli", "dev", "set", self.iface, "managed", "no"])
+            rc, _ = sh(["nmcli", "dev", "set", i, "managed", "no"])
             self.nm = rc == 0
-        sh(["ip", "link", "set", self.iface, "down"])
-        rc, out = sh(["iw", "dev", self.iface, "set", "type", "monitor"])
-        sh(["ip", "link", "set", self.iface, "up"])
-        if rc != 0 or iface_type(self.iface) != "monitor":
-            self.status = "no monitor (driver?)"
-            return False
-        return True
+        # stop any wpa_supplicant bound to just this iface (others untouched)
+        if shutil.which("wpa_cli"):
+            sh(["wpa_cli", "-i", i, "terminate"], timeout=3)
+        sh(["iw", "dev", i, "disconnect"], timeout=3)
+        errs = []
+        # 1) standard nl80211
+        ok, e = self._try(["ip", "link", "set", i, "down"],
+                          ["iw", "dev", i, "set", "type", "monitor"],
+                          ["ip", "link", "set", i, "up"])
+        if ok and iface_type(i) == "monitor":
+            self.cap_iface = i
+            return True
+        errs.append("iw: " + e)
+        # 2) wireless-extensions (some Realtek out-of-tree drivers)
+        if shutil.which("iwconfig"):
+            ok, e = self._try(["ip", "link", "set", i, "down"],
+                              ["iwconfig", i, "mode", "monitor"],
+                              ["ip", "link", "set", i, "up"])
+            if ok and iface_type(i) == "monitor":
+                self.cap_iface = i
+                return True
+            errs.append("iwconfig: " + e)
+        # 3) extra monitor vif on the same phy (ath9k_htc, mt76, rt2800usb)
+        mon = (i + "mon")[:15]
+        sh(["iw", "dev", mon, "del"])
+        ok, e = self._try(["iw", "phy", self.phy, "interface", "add", mon, "type", "monitor"],
+                          ["ip", "link", "set", i, "down"],
+                          ["ip", "link", "set", mon, "up"])
+        if ok:
+            self.cap_iface = mon
+            self.made_vif = mon
+            return True
+        sh(["iw", "dev", mon, "del"])
+        sh(["ip", "link", "set", i, "up"])
+        errs.append("vif: " + e)
+        self.status = "FAILED"
+        self.error = " | ".join(errs)
+        return False
 
     def restore(self):
+        if self.made_vif:
+            sh(["iw", "dev", self.made_vif, "del"])
         if not os.path.exists("/sys/class/net/%s" % self.iface):
             return
-        sh(["ip", "link", "set", self.iface, "down"])
-        sh(["iw", "dev", self.iface, "set", "type",
-            self.orig_type if self.orig_type != "monitor" else "managed"])
+        if not self.made_vif:
+            sh(["ip", "link", "set", self.iface, "down"])
+            sh(["iw", "dev", self.iface, "set", "type",
+                self.orig_type if self.orig_type != "monitor" else "managed"])
         sh(["ip", "link", "set", self.iface, "up"])
         if self.nm:
             sh(["nmcli", "dev", "set", self.iface, "managed", "yes"])
 
     def set_chan(self, ch):
-        rc, _ = sh(["iw", "dev", self.iface, "set", "channel", str(ch)], timeout=3)
+        rc, out = sh(["iw", "dev", self.cap_iface, "set", "channel", str(ch)], timeout=3)
+        if rc != 0 and shutil.which("iwconfig"):
+            rc, out = sh(["iwconfig", self.cap_iface, "channel", str(ch)], timeout=3)
         if rc == 0:
             self.cur = ch
+        else:
+            self.bad_chans.add(ch)
         return rc == 0
 
     # -- capture
     def start(self):
         if not self.chans_all:
-            self.status = "no channels"
+            self.status = "FAILED"
+            self.error = "driver reports no usable channels (check: iw phy %s info)" % self.phy
             self.dead = True
             return
         if not self.to_monitor():
@@ -373,17 +431,18 @@ class Adapter:
     def run(self):
         try:
             s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
-            s.bind((self.iface, 0))
+            s.bind((self.cap_iface, 0))
             s.settimeout(0.1)
         except OSError as e:
-            self.status = "socket: %s" % e.strerror
+            self.status = "FAILED"
+            self.error = "socket: %s" % e.strerror
             self.dead = True
             return
         idx, next_hop, last_set = 0, 0.0, None
         while not STOP.is_set() and not self.dead:
             t = now()
             with self.lock:
-                chans = list(self.assigned)
+                chans = [c for c in self.assigned if c not in self.bad_chans] or list(self.assigned)
             if chans and t >= next_hop:
                 idx %= len(chans)
                 ch = chans[idx]
@@ -713,6 +772,110 @@ class State:
         self.db.close()
 
 
+# ------------------------------------------------------------------ USB / doctor
+
+# Known USB Wi-Fi IDs -> (chip, kernel driver, how to get it)
+USB_WIFI = {
+    "0cf3:9271": ("Atheros AR9271", "ath9k_htc", "sudo apt install firmware-atheros"),
+    "0cf3:7015": ("Atheros AR7010", "ath9k_htc", "sudo apt install firmware-atheros"),
+    "148f:3070": ("Ralink RT3070", "rt2800usb", "sudo apt install firmware-misc-nonfree"),
+    "148f:3072": ("Ralink RT3072", "rt2800usb", "sudo apt install firmware-misc-nonfree"),
+    "148f:5370": ("Ralink RT5370", "rt2800usb", "sudo apt install firmware-misc-nonfree"),
+    "148f:5372": ("Ralink RT5372", "rt2800usb", "sudo apt install firmware-misc-nonfree"),
+    "148f:7601": ("MediaTek MT7601U", "mt7601u", "sudo apt install firmware-misc-nonfree"),
+    "0e8d:7610": ("MediaTek MT7610U", "mt76x0u", "sudo apt install firmware-misc-nonfree"),
+    "0e8d:7612": ("MediaTek MT7612U", "mt76x2u", "sudo apt install firmware-misc-nonfree"),
+    "0e8d:7961": ("MediaTek MT7921AU", "mt7921u", "needs kernel 5.18+ and firmware-misc-nonfree"),
+    "0bda:8812": ("Realtek RTL8812AU", "88XXau", "build https://github.com/aircrack-ng/rtl8812au"),
+    "0bda:881a": ("Realtek RTL8812AU", "88XXau", "build https://github.com/aircrack-ng/rtl8812au"),
+    "0bda:8813": ("Realtek RTL8814AU", "8814au", "build https://github.com/morrownr/8814au"),
+    "0bda:a811": ("Realtek RTL8811AU", "88XXau", "build https://github.com/aircrack-ng/rtl8812au"),
+    "0bda:0811": ("Realtek RTL8811AU", "88XXau", "build https://github.com/aircrack-ng/rtl8812au"),
+    "2357:0101": ("TP-Link T4U (RTL8812AU)", "88XXau", "build https://github.com/aircrack-ng/rtl8812au"),
+    "2357:0103": ("TP-Link T4UH (RTL8812AU)", "88XXau", "build https://github.com/aircrack-ng/rtl8812au"),
+    "2357:010d": ("TP-Link T4U v3 (RTL8812AU)", "88XXau", "build https://github.com/aircrack-ng/rtl8812au"),
+    "0bda:8179": ("Realtek RTL8188EUS", "r8188eu/rtl8xxxu", "in-kernel; monitor mode is weak on this chip"),
+    "0bda:8176": ("Realtek RTL8188CUS", "rtl8xxxu", "in-kernel"),
+    "0bda:8178": ("Realtek RTL8192CU", "rtl8xxxu", "in-kernel"),
+    "0bda:c811": ("Realtek RTL8821CU", "8821cu", "build https://github.com/morrownr/8821cu-20210916"),
+    "0bda:b812": ("Realtek RTL88x2BU", "88x2bu", "build https://github.com/morrownr/88x2bu-20210702"),
+}
+
+
+def usb_wifi_devices():
+    """List (id, chip, bound_driver or None, has_netdev, hint) for known USB Wi-Fi sticks."""
+    out = []
+    for d in glob.glob("/sys/bus/usb/devices/*"):
+        vid, pid = read(d + "/idVendor"), read(d + "/idProduct")
+        if not vid:
+            continue
+        uid = "%s:%s" % (vid.lower(), pid.lower())
+        if uid not in USB_WIFI:
+            continue
+        chip, drv, hint = USB_WIFI[uid]
+        bound, net = None, False
+        for intf in glob.glob(d + "/" + os.path.basename(d) + ":*"):
+            if os.path.exists(intf + "/driver"):
+                bound = os.path.basename(os.path.realpath(intf + "/driver"))
+            if glob.glob(intf + "/net/*") or glob.glob(intf + "/ieee80211/*"):
+                net = True
+        out.append((uid, chip, bound, net, drv, hint))
+    return out
+
+
+def no_driver_lines():
+    lines = []
+    for uid, chip, bound, net, drv, hint in usb_wifi_devices():
+        if not net:
+            lines.append("%s (%s) is plugged in but has %s — %s" % (
+                chip, uid, "no driver loaded" if not bound else "no Wi-Fi interface (firmware?)", hint))
+    return lines
+
+
+def doctor():
+    print("sWarD doctor\n============\n")
+    for tool in ("iw", "ip", "iwconfig", "nmcli", "rfkill", "lsusb"):
+        print("  %-9s %s" % (tool, shutil.which(tool) or "missing"))
+    print("\nUSB Wi-Fi sticks:")
+    devs = usb_wifi_devices()
+    if not devs:
+        print("  none recognised. All USB devices:")
+        rc, out = sh(["lsusb"]) if shutil.which("lsusb") else (1, "")
+        print("  " + (out.strip().replace("\n", "\n  ") if rc == 0 else "(install usbutils for lsusb)"))
+    for uid, chip, bound, net, drv, hint in devs:
+        ok = net
+        print("  [%s] %-26s %s  driver=%s  interface=%s" % ("OK" if ok else "!!", chip, uid,
+                                                           bound or "NONE", "yes" if net else "NO"))
+        if not ok:
+            print("        fix: " + hint)
+    print("\nWireless interfaces:")
+    for iface, info in sorted(wireless_ifaces().items()):
+        chans = phy_channels(info["phy"])
+        print("  %-10s %-6s %-14s %-4s type=%-8s up=%s  channels=%d" % (
+            iface, info["phy"], info["driver"], "USB" if info["usb"] else "int", iface_type(iface),
+            read("/sys/class/net/%s/operstate" % iface), len(chans)))
+        rc, out = sh(["iw", "phy", info["phy"], "info"])
+        modes = out.split("Supported interface modes:")[1].split("\n\t\tBand")[0] if "Supported interface modes:" in out else ""
+        print("             monitor mode supported: %s" % ("yes" if "monitor" in modes else
+                                                         "NOT reported by driver" if modes else "unknown"))
+    if shutil.which("rfkill"):
+        _, out = sh(["rfkill", "list"])
+        if "blocked: yes" in out:
+            print("\n!! A radio is blocked:  sudo rfkill unblock all\n" + out)
+    rc, out = sh(["dmesg"])
+    if rc == 0:
+        hits = [l for l in out.splitlines() if any(k in l.lower() for k in
+                ("firmware", "ath9k", "rt2800", "mt76", "rtl8", "88xxau", "usb disconnect", "over-current"))]
+        if hits:
+            print("\nRecent kernel messages (look for 'failed' / 'firmware'):")
+            for l in hits[-15:]:
+                print("  " + l)
+    print("\nTips:\n  * Four adapters can draw more power than the board's USB ports give. If sticks\n"
+          "    disconnect or show 'over-current', use a powered USB hub.\n"
+          "  * After installing firmware or a driver: unplug and replug the stick.\n"
+          "  * Paste this whole output to get help.")
+
+
 # ------------------------------------------------------------------ manager
 
 class Manager:
@@ -721,6 +884,7 @@ class Manager:
         self.state = state
         self.adapters = {}
         self.skipped = {}
+        self.no_driver = []
 
     def eligible(self, iface, info):
         if iface in self.args.exclude:
@@ -734,8 +898,9 @@ class Manager:
     def scan(self):
         found = wireless_ifaces()
         changed = False
+        ours = {a.made_vif for a in self.adapters.values() if a.made_vif}
         for iface, info in found.items():
-            if iface in self.adapters:
+            if iface in self.adapters or iface in ours:
                 continue
             ok, why = self.eligible(iface, info)
             if not ok:
@@ -753,6 +918,7 @@ class Manager:
                 changed = True
             elif a.dead and a.status == "gone":
                 changed = True
+        self.no_driver = no_driver_lines()
         if changed:
             assign_channels(self.adapters.values())
 
@@ -762,16 +928,42 @@ class Manager:
             if a.thread:
                 a.thread.join(timeout=1)
         for a in self.adapters.values():
-            if a.status not in ("no monitor (driver?)", "no channels"):
+            if a.cap_iface != a.iface or a.status != "FAILED":
                 a.restore()
 
 
 # ------------------------------------------------------------------ UI
 
-VIEWS = ["APs", "Clients", "Probes"]
-SORTS = {"APs": ["rssi", "last", "ssid", "chan", "clients"],
-         "Clients": ["rssi", "last", "mac"],
-         "Probes": ["last", "ssid", "count"]}
+VIEWS = ["Networks", "Devices", "Searches"]
+SORTS = {"Networks": ["signal", "last", "name", "chan", "devices"],
+         "Devices": ["signal", "last", "mac"],
+         "Searches": ["last", "name", "count"]}
+SORT_KEY = {"signal": "rssi", "last": "last", "name": "ssid", "chan": "chan",
+            "devices": "clients", "mac": "mac", "count": "count"}
+FRIENDLY = {"ath9k_htc": "Atheros AR9271", "rt2800usb": "Ralink RT3070/5370",
+            "mt76x2u": "MediaTek MT7612U", "mt76x0u": "MediaTek MT7610U",
+            "mt7601u": "MediaTek MT7601U", "mt7921u": "MediaTek MT7921U",
+            "rtl88XXau": "Realtek 88xxAU", "88XXau": "Realtek 88xxAU",
+            "rtl8812au": "Realtek RTL8812AU", "8812au": "Realtek RTL8812AU",
+            "rtl8814au": "Realtek RTL8814AU", "8814au": "Realtek RTL8814AU",
+            "rtl8xxxu": "Realtek RTL8xxxU", "r8188eu": "Realtek RTL8188EU",
+            "rtl8188eu": "Realtek RTL8188EU", "rtl8821cu": "Realtek RTL8821CU",
+            "rtw88_8822bu": "Realtek RTL8822BU", "rtw88_8821cu": "Realtek RTL8821CU",
+            "rtw88_8812au": "Realtek RTL8812AU", "rtw88_8814au": "Realtek RTL8814AU"}
+
+C_TITLE, C_GOOD, C_MID, C_BAD, C_PURPLE, C_DIM, C_SEL, C_KEY = range(1, 9)
+
+
+def bars(r):
+    if r >= -55:
+        return "████"
+    if r >= -67:
+        return "███░"
+    if r >= -75:
+        return "██░░"
+    if r >= -85:
+        return "█░░░"
+    return "░░░░"
 
 
 class UI:
@@ -781,38 +973,61 @@ class UI:
         self.sort = {v: 0 for v in VIEWS}
         self.filter = ""
         self.top = 0
+        self.sel = 0
+        self.show_adapters = True
         curses.curs_set(0)
         scr.nodelay(True)
         scr.keypad(True)
         curses.start_color()
-        curses.use_default_colors()
-        for i, c in enumerate([curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_YELLOW,
-                               curses.COLOR_RED, curses.COLOR_MAGENTA], 1):
-            curses.init_pair(i, c, -1)
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        pairs = {C_TITLE: (curses.COLOR_BLACK, curses.COLOR_CYAN),
+                 C_GOOD: (curses.COLOR_GREEN, bg), C_MID: (curses.COLOR_YELLOW, bg),
+                 C_BAD: (curses.COLOR_RED, bg), C_PURPLE: (curses.COLOR_MAGENTA, bg),
+                 C_DIM: (curses.COLOR_WHITE, bg), C_SEL: (curses.COLOR_BLACK, curses.COLOR_WHITE),
+                 C_KEY: (curses.COLOR_BLACK, curses.COLOR_YELLOW)}
+        for k, (fg, b) in pairs.items():
+            curses.init_pair(k, fg, b)
 
-    def rssi_attr(self, r):
-        if r >= -60:
-            return curses.color_pair(2)
-        if r >= -75:
-            return curses.color_pair(3)
-        return curses.color_pair(4)
+    def c(self, n, bold=True):
+        return curses.color_pair(n) | (curses.A_BOLD if bold else 0)
+
+    def sig_attr(self, r):
+        return self.c(C_GOOD if r >= -67 else C_MID if r >= -80 else C_BAD)
+
+    def enc_attr(self, e):
+        if e == "OPEN":
+            return self.c(C_BAD)
+        if e == "WEP" or e == "WPA":
+            return self.c(C_MID)
+        if e.startswith("WPA3") or e == "OWE":
+            return self.c(C_PURPLE)
+        return self.c(C_GOOD)
 
     def put(self, y, x, s, attr=0):
         h, w = self.scr.getmaxyx()
-        if 0 <= y < h and x < w:
+        if 0 <= y < h and 0 <= x < w - 1:
             try:
                 self.scr.addnstr(y, x, s, w - x - 1, attr)
             except curses.error:
                 pass
 
+    def fill(self, y, attr):
+        _, w = self.scr.getmaxyx()
+        self.put(y, 0, " " * (w - 1), attr)
+
     def rows(self):
         v = VIEWS[self.view]
-        key = SORTS[v][self.sort[v]]
+        label = SORTS[v][self.sort[v]]
+        key = SORT_KEY[label]
         f = self.filter.lower()
         with LOCK:
-            if v == "APs":
+            if v == "Networks":
                 items = [dict(a) for a in self.state.aps.values()]
-            elif v == "Clients":
+            elif v == "Devices":
                 items = [dict(c) for c in self.state.clients.values()]
                 for c in items:
                     ap = self.state.aps.get(c["bssid"] or "")
@@ -825,81 +1040,150 @@ class UI:
                 for p in items:
                     p["count"] = cnt[p["ssid"]]
         if f:
-            items = [i for i in items if f in (i.get("ssid", "") + " " + i.get("bssid", "") + " "
-                                                 + i.get("mac", "") + " " + i.get("enc", "")).lower()]
+            items = [i for i in items if f in " ".join(str(i.get(k, "")) for k in
+                                                       ("ssid", "bssid", "mac", "enc")).lower()]
         rev = key in ("rssi", "last", "clients", "count")
         items.sort(key=lambda i: (i.get(key) if i.get(key) is not None else ""), reverse=rev)
-        return v, key, items
+        return v, label, items
+
+    def draw_header(self):
+        st = self.state
+        el = int(now() - st.start)
+        with LOCK:
+            na, nc, np_ = len(st.aps), len(st.clients), len(st.probes)
+        self.fill(0, self.c(C_TITLE))
+        self.put(0, 1, " %s " % NAME, self.c(C_TITLE) | curses.A_REVERSE)
+        self.put(0, len(NAME) + 4, "Networks: %d   Devices: %d   Searches: %d   Time: %02d:%02d:%02d" % (
+            na, nc, np_, el // 3600, el // 60 % 60, el % 60), self.c(C_TITLE))
+        fix = st.gps.get()
+        if fix:
+            gps, ga = "GPS: %.5f, %.5f" % fix[:2], self.c(C_GOOD)
+        elif st.gps.source != "none":
+            gps, ga = "GPS: waiting for fix (%s)" % st.gps.source, self.c(C_MID)
+        else:
+            gps, ga = "GPS: not connected (optional)", self.c(C_DIM, False)
+        self.put(1, 1, gps, ga)
+        return 3
+
+    def draw_adapters(self, y):
+        ads = list(self.mgr.adapters.values())
+        self.put(y, 1, "ANTENNAS", curses.A_BOLD | curses.A_UNDERLINE)
+        y += 1
+        if not ads:
+            self.put(y, 3, "No USB Wi-Fi adapter found yet. Plug one in, or run:  sudo python3 sWarD.py --doctor",
+                     self.c(C_MID))
+            y += 1
+        for a in ads:
+            a.tick_rate()
+            name = FRIENDLY.get(a.driver, a.driver)
+            band = "2.4 + 5 GHz" if a.has5 else "2.4 GHz"
+            if a.status == "capturing":
+                dot, da = "●", self.c(C_GOOD)
+                info = "listening on ch %-3s  %4.0f packets/s" % (a.cur or "-", a.rate)
+                if a.rate == 0 and a.pkts == 0 and now() - self.state.start > 10:
+                    dot, da = "●", self.c(C_MID)
+                    info += "   (no packets yet)"
+            else:
+                dot, da = "●", self.c(C_BAD)
+                info = a.status
+            self.put(y, 3, dot, da)
+            self.put(y, 5, "%-9s" % a.cap_iface, curses.A_BOLD)
+            self.put(y, 15, "%-20s %-12s" % (name[:20], band))
+            self.put(y, 49, info, da)
+            y += 1
+            if a.status == "FAILED" and a.error:
+                self.put(y, 7, "why: " + a.error, self.c(C_BAD, False))
+                y += 1
+                self.put(y, 7, "fix: run  sudo python3 sWarD.py --doctor", self.c(C_MID, False))
+                y += 1
+        for iface, why in self.mgr.skipped.items():
+            if iface not in self.mgr.adapters:
+                self.put(y, 3, "○", self.c(C_DIM, False))
+                self.put(y, 5, "%-9s %s" % (iface, why), self.c(C_DIM, False))
+                y += 1
+        for line in self.mgr.no_driver:
+            self.put(y, 3, "!", self.c(C_BAD))
+            self.put(y, 5, line, self.c(C_BAD, False))
+            y += 1
+        return y + 1
 
     def draw(self):
         s = self.scr
         s.erase()
         h, w = s.getmaxyx()
-        st = self.state
-        el = int(now() - st.start)
-        fix = st.gps.get()
-        gps = ("%.5f,%.5f" % fix[:2]) if fix else ("GPS: " + ("no fix (%s)" % st.gps.source
-                                                              if st.gps.source != "none" else "none"))
-        with LOCK:
-            na, nc, np_ = len(st.aps), len(st.clients), len(st.probes)
-        self.put(0, 0, " %s  APs %d  Clients %d  Probes %d  frames %d  %02d:%02d:%02d  %s " % (
-            NAME, na, nc, np_, st.frames, el // 3600, el // 60 % 60, el % 60, gps),
-            curses.color_pair(1) | curses.A_REVERSE | curses.A_BOLD)
-        y = 1
-        ads = list(self.mgr.adapters.values())
-        if not ads:
-            self.put(y, 1, "No USB Wi-Fi adapters yet — plug one in.", curses.color_pair(3))
-            y += 1
-        for a in ads:
-            with a.lock:
-                ch = a.assigned
-            chs = ",".join(map(str, ch[:12])) + ("…" if len(ch) > 12 else "")
-            a.tick_rate()
-            col = curses.color_pair(2) if a.status == "capturing" else curses.color_pair(4)
-            self.put(y, 1, "%-9s %-12s %-6s ch %3s  %5.0f pkt/s  %-10s [%s]" % (
-                a.iface, a.driver[:12], "2.4/5" if a.has5 else "2.4", a.cur or "-", a.rate,
-                a.status[:20], chs), col)
-            y += 1
-        for iface, why in self.mgr.skipped.items():
-            if iface not in self.mgr.adapters:
-                self.put(y, 1, "%-9s %s" % (iface, why), curses.A_DIM)
-                y += 1
-        y += 1
-        v, key, items = self.rows()
-        tabs = "  ".join(("[%s]" if i == self.view else " %s ") % n for i, n in enumerate(VIEWS))
-        self.put(y, 0, " %s   sort:%s  %s" % (tabs, key, ("filter:" + self.filter) if self.filter else ""),
-                 curses.A_BOLD)
-        y += 1
-        if v == "APs":
-            hdr = "%-17s %-24s %4s %-8s %4s %4s %3s %s" % ("BSSID", "SSID", "CH", "ENC", "RSSI", "BEST", "CL", "LAST")
-        elif v == "Clients":
-            hdr = "%-17s %-17s %-24s %4s %s" % ("CLIENT", "BSSID", "SSID", "RSSI", "LAST")
+        y = self.draw_header()
+        if self.show_adapters:
+            y = self.draw_adapters(y)
+        v, label, items = self.rows()
+        # tabs
+        x = 1
+        for i, n in enumerate(VIEWS):
+            t = " %s " % n
+            self.put(y, x, t, self.c(C_SEL) if i == self.view else self.c(C_DIM, False))
+            x += len(t) + 1
+        self.put(y, x + 2, "sorted by %s%s" % (label, ("   filter: " + self.filter) if self.filter else ""),
+                 self.c(C_MID, False))
+        y += 2
+        sw = max(12, min(32, w - 62))
+        if v == "Networks":
+            hdr = "%-*s  %-11s %3s  %-8s %3s  %-17s %s" % (sw, "NAME", "SIGNAL", "CH", "SECURITY", "DEV", "MAC (BSSID)", "SEEN")
+        elif v == "Devices":
+            hdr = "%-17s  %-11s  %-*s  %s" % ("DEVICE MAC", "SIGNAL", sw, "CONNECTED TO", "SEEN")
         else:
-            hdr = "%-17s %-32s %5s %s" % ("CLIENT", "PROBED SSID", "#CL", "LAST")
-        self.put(y, 0, hdr, curses.A_UNDERLINE)
+            hdr = "%-17s  %-*s  %8s  %s" % ("DEVICE MAC", sw, "LOOKING FOR NETWORK", "DEVICES", "SEEN")
+        self.put(y, 1, hdr, curses.A_BOLD | curses.A_UNDERLINE)
         y += 1
-        space = h - y - 1
-        self.top = max(0, min(self.top, len(items) - space))
-        for it in items[self.top:self.top + space]:
-            last = datetime.fromtimestamp(it["last"]).strftime("%H:%M:%S")
-            if v == "APs":
-                ssid = it["ssid"] or "<hidden>"
-                line = "%-17s %-24s %4s %-8s %4d %4d %3d %s" % (
-                    it["bssid"], ssid[:24], it["chan"], it["enc"], it["rssi"], it["best"], it["clients"], last)
-                attr = self.rssi_attr(it["rssi"])
-                if it["enc"] in ("OPEN", "WEP"):
-                    attr |= curses.A_BOLD
-            elif v == "Clients":
-                line = "%-17s %-17s %-24s %4d %s" % (it["mac"], it["bssid"] or "(not assoc)",
-                                                     (it["ssid"] or "")[:24], it["rssi"], last)
-                attr = self.rssi_attr(it["rssi"])
+        space = max(1, h - y - 2)
+        n = len(items)
+        self.sel = max(0, min(self.sel, n - 1))
+        if self.sel < self.top:
+            self.top = self.sel
+        elif self.sel >= self.top + space:
+            self.top = self.sel - space + 1
+        if not items:
+            self.put(y + 1, 3, "Nothing yet — listening..." if not self.filter else "No matches for filter.",
+                     self.c(C_DIM, False))
+        for idx in range(self.top, min(n, self.top + space)):
+            it = items[idx]
+            ago = int(now() - it["last"])
+            seen = "now" if ago < 3 else ("%ds ago" % ago if ago < 60 else "%dm ago" % (ago // 60))
+            selected = idx == self.sel
+            if selected:
+                self.fill(y, self.c(C_SEL))
+            if v == "Networks":
+                name = it["ssid"] or "(hidden)"
+                self.put(y, 1, "%-*s" % (sw, name[:sw]),
+                         self.c(C_SEL) if selected else (curses.A_BOLD if it["ssid"] else self.c(C_DIM, False)))
+                x = sw + 3
+                self.put(y, x, "%s %4d" % (bars(it["rssi"]), it["rssi"]),
+                         self.c(C_SEL) if selected else self.sig_attr(it["rssi"]))
+                self.put(y, x + 12, "%3s" % it["chan"], self.c(C_SEL) if selected else 0)
+                self.put(y, x + 17, "%-8s" % it["enc"], self.c(C_SEL) if selected else self.enc_attr(it["enc"]))
+                self.put(y, x + 26, "%3d  %-17s %s" % (it["clients"], it["bssid"], seen),
+                         self.c(C_SEL) if selected else 0)
+            elif v == "Devices":
+                self.put(y, 1, "%-17s" % it["mac"], self.c(C_SEL) if selected else curses.A_BOLD)
+                self.put(y, 20, "%s %4d" % (bars(it["rssi"]), it["rssi"]),
+                         self.c(C_SEL) if selected else self.sig_attr(it["rssi"]))
+                conn = it["ssid"] or (it["bssid"] or "not connected")
+                self.put(y, 33, "%-*s  %s" % (sw, conn[:sw], seen), self.c(C_SEL) if selected else 0)
             else:
-                line = "%-17s %-32s %5d %s" % (it["mac"], it["ssid"][:32], it["count"], last)
-                attr = curses.color_pair(5)
-            self.put(y, 0, line, attr)
+                self.put(y, 1, "%-17s" % it["mac"], self.c(C_SEL) if selected else 0)
+                self.put(y, 20, "%-*s" % (sw, it["ssid"][:sw]), self.c(C_SEL) if selected else self.c(C_PURPLE))
+                self.put(y, 22 + sw, "%8d  %s" % (it["count"], seen), self.c(C_SEL) if selected else 0)
             y += 1
-        self.put(h - 1, 0, " Tab view  s sort  / filter  c clear  ↑↓ PgUp/PgDn  q quit   %s" %
-                 os.path.basename(st.csv_path), curses.A_REVERSE)
+        if n > space:
+            self.put(h - 2, w - 22, "%d-%d of %d" % (self.top + 1, min(n, self.top + space), n),
+                     self.c(C_DIM, False))
+        # footer
+        self.fill(h - 1, self.c(C_DIM, False))
+        x = 0
+        for k, d in (("Tab", "view"), ("S", "sort"), ("/", "filter"), ("C", "clear"),
+                     ("A", "antennas"), ("↑↓", "move"), ("Q", "quit")):
+            self.put(h - 1, x, " %s " % k, self.c(C_KEY))
+            x += len(k) + 2
+            self.put(h - 1, x, " %s  " % d)
+            x += len(d) + 3
         s.refresh()
 
     def prompt(self, label):
@@ -907,8 +1191,8 @@ class UI:
         curses.echo()
         curses.curs_set(1)
         self.scr.nodelay(False)
-        self.put(h - 1, 0, " " * (w - 1), curses.A_REVERSE)
-        self.put(h - 1, 0, label, curses.A_REVERSE)
+        self.fill(h - 1, self.c(C_KEY))
+        self.put(h - 1, 0, label, self.c(C_KEY))
         try:
             txt = self.scr.getstr(h - 1, len(label), 40).decode("utf-8", "ignore")
         except curses.error:
@@ -925,22 +1209,29 @@ class UI:
             return False
         if k == 9:
             self.view = (self.view + 1) % len(VIEWS)
-            self.top = 0
-        elif k == ord("s"):
+            self.top = self.sel = 0
+        elif k == curses.KEY_BTAB:
+            self.view = (self.view - 1) % len(VIEWS)
+            self.top = self.sel = 0
+        elif k in (ord("s"), ord("S")):
             self.sort[v] = (self.sort[v] + 1) % len(SORTS[v])
         elif k == ord("/"):
-            self.filter = self.prompt(" filter: ")
-            self.top = 0
-        elif k == ord("c"):
+            self.filter = self.prompt(" Filter (name, MAC or security): ")
+            self.top = self.sel = 0
+        elif k in (ord("c"), ord("C")):
             self.filter = ""
-        elif k == curses.KEY_DOWN:
-            self.top += 1
-        elif k == curses.KEY_UP:
-            self.top = max(0, self.top - 1)
+        elif k in (ord("a"), ord("A")):
+            self.show_adapters = not self.show_adapters
+        elif k in (curses.KEY_DOWN, ord("j")):
+            self.sel += 1
+        elif k in (curses.KEY_UP, ord("k")):
+            self.sel = max(0, self.sel - 1)
         elif k == curses.KEY_NPAGE:
-            self.top += h // 2
+            self.sel += h // 2
         elif k == curses.KEY_PPAGE:
-            self.top = max(0, self.top - h // 2)
+            self.sel = max(0, self.sel - h // 2)
+        elif k == curses.KEY_HOME:
+            self.sel = 0
         return True
 
 
@@ -983,8 +1274,12 @@ def main():
     ap.add_argument("--include", action="append", default=[], help="also use this (onboard) iface")
     ap.add_argument("--exclude", action="append", default=[], help="never touch this iface")
     ap.add_argument("--list", action="store_true", help="list adapters and exit")
+    ap.add_argument("--doctor", action="store_true", help="diagnose adapters/drivers and exit")
     args = ap.parse_args()
 
+    if args.doctor:
+        doctor()
+        return
     if not shutil.which("iw"):
         sys.exit("sWarD needs the 'iw' tool:  sudo apt install iw")
     if args.list:
