@@ -273,12 +273,41 @@ def parse_frame(pkt):
 # ------------------------------------------------------------------ adapters
 
 def iface_type(iface):
-    _, out = sh(["iw", "dev", iface, "info"])
+    rc, out = sh(["iw", "dev", iface, "info"])
     for line in out.splitlines():
         line = line.strip()
         if line.startswith("type "):
             return line.split()[1]
+    if shutil.which("iwconfig"):  # wireless-extensions-only drivers
+        _, out = sh(["iwconfig", iface])
+        if "Mode:Monitor" in out:
+            return "monitor"
+    # ARPHRD_IEEE80211_RADIOTAP = 803
+    if read("/sys/class/net/%s/type" % iface) == "803":
+        return "monitor"
     return "managed"
+
+
+DEFAULT_CHANS = list(range(1, 14)) + [36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112,
+                                      116, 120, 124, 128, 132, 136, 140, 149, 153, 157, 161, 165]
+
+
+def wext_channels(iface):
+    """Channel list from 'iwlist IFACE channel' for drivers without nl80211."""
+    if not shutil.which("iwlist"):
+        return []
+    _, out = sh(["iwlist", iface, "channel"])
+    chans = []
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("Channel ") and ":" in line:
+            try:
+                ch = int(line.split()[1])
+            except (ValueError, IndexError):
+                continue
+            if ch and ch not in chans:
+                chans.append(ch)
+    return chans
 
 
 def phy_channels(phy):
@@ -301,13 +330,29 @@ def phy_channels(phy):
 
 
 def wireless_ifaces():
+    """Wireless interfaces: nl80211 ones (phy80211) and wireless-extensions-only ones."""
     out = {}
-    for d in glob.glob("/sys/class/net/*/phy80211"):
-        iface = d.split("/")[4]
-        dev = os.path.realpath("/sys/class/net/%s/device" % iface)
-        drv = os.path.basename(os.path.realpath("/sys/class/net/%s/device/driver" % iface))
-        out[iface] = {"usb": "/usb" in dev, "driver": drv, "phy": read(d + "/name")}
+    for d in glob.glob("/sys/class/net/*"):
+        iface = os.path.basename(d)
+        has_phy = os.path.exists(d + "/phy80211")
+        if not (has_phy or os.path.isdir(d + "/wireless")):
+            continue
+        dev = os.path.realpath(d + "/device")
+        drv = os.path.basename(os.path.realpath(d + "/device/driver"))
+        if not drv and os.path.exists(d + "/device/../driver"):
+            drv = os.path.basename(os.path.realpath(d + "/device/../driver"))
+        out[iface] = {"usb": "/usb" in dev, "driver": drv or "?",
+                      "phy": read(d + "/phy80211/name") if has_phy else ""}
     return out
+
+
+def iface_channels(iface, phy):
+    chans = phy_channels(phy) if phy else []
+    if not chans:
+        chans = wext_channels(iface)
+    if not chans:
+        chans = list(DEFAULT_CHANS)
+    return chans
 
 
 class Adapter:
@@ -316,7 +361,7 @@ class Adapter:
         self.driver = info["driver"]
         self.phy = info["phy"]
         self.state = state
-        self.chans_all = phy_channels(self.phy)
+        self.chans_all = iface_channels(iface, self.phy)
         self.has5 = any(c > 14 for c in self.chans_all)
         self.assigned = []
         self.cur = 0
@@ -374,7 +419,13 @@ class Adapter:
                 self.cap_iface = i
                 return True
             errs.append("iwconfig: " + e)
+        else:
+            errs.append("iwconfig not installed (sudo apt install wireless-tools)")
         # 3) extra monitor vif on the same phy (ath9k_htc, mt76, rt2800usb)
+        if not self.phy:
+            self.status = "FAILED"
+            self.error = " | ".join(errs) + " | driver has no nl80211 phy (rebuild with CONFIG_IOCTL_CFG80211=y)"
+            return False
         mon = (i + "mon")[:15]
         sh(["iw", "dev", mon, "del"])
         ok, e = self._try(["iw", "phy", self.phy, "interface", "add", mon, "type", "monitor"],
@@ -850,10 +901,13 @@ def doctor():
             print("        fix: " + hint)
     print("\nWireless interfaces:")
     for iface, info in sorted(wireless_ifaces().items()):
-        chans = phy_channels(info["phy"])
+        chans = iface_channels(iface, info["phy"])
         print("  %-10s %-6s %-14s %-4s type=%-8s up=%s  channels=%d" % (
             iface, info["phy"], info["driver"], "USB" if info["usb"] else "int", iface_type(iface),
             read("/sys/class/net/%s/operstate" % iface), len(chans)))
+        if not info["phy"]:
+            print("             API: wireless-extensions only (no nl80211); sWarD will use iwconfig")
+            continue
         rc, out = sh(["iw", "phy", info["phy"], "info"])
         modes = out.split("Supported interface modes:")[1].split("\n\t\tBand")[0] if "Supported interface modes:" in out else ""
         print("             monitor mode supported: %s" % ("yes" if "monitor" in modes else
@@ -949,7 +1003,9 @@ FRIENDLY = {"ath9k_htc": "Atheros AR9271", "rt2800usb": "Ralink RT3070/5370",
             "rtl8xxxu": "Realtek RTL8xxxU", "r8188eu": "Realtek RTL8188EU",
             "rtl8188eu": "Realtek RTL8188EU", "rtl8821cu": "Realtek RTL8821CU",
             "rtw88_8822bu": "Realtek RTL8822BU", "rtw88_8821cu": "Realtek RTL8821CU",
-            "rtw88_8812au": "Realtek RTL8812AU", "rtw88_8814au": "Realtek RTL8814AU"}
+            "rtw88_8812au": "Realtek RTL8812AU", "rtw88_8814au": "Realtek RTL8814AU",
+            "rtl88x2bu": "Realtek RTL88x2BU", "88x2bu": "Realtek RTL88x2BU",
+            "rtw88_8822bu": "Realtek RTL88x2BU", "rtw_8822bu": "Realtek RTL88x2BU"}
 
 C_TITLE, C_GOOD, C_MID, C_BAD, C_PURPLE, C_DIM, C_SEL, C_KEY = range(1, 9)
 
@@ -1259,7 +1315,7 @@ def main_loop(scr, mgr, state):
 
 def list_adapters():
     for iface, info in sorted(wireless_ifaces().items()):
-        chans = phy_channels(info["phy"])
+        chans = iface_channels(iface, info["phy"])
         bands = "2.4/5" if any(c > 14 for c in chans) else "2.4"
         print("%-10s %-6s %-14s %-4s %-6s type=%s  ch=%s" % (
             iface, info["phy"], info["driver"], "USB" if info["usb"] else "int", bands,
